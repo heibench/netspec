@@ -40,7 +40,7 @@ jobs:
           # Full history: the ancestry check needs to see main.
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       # The gate the safety argument rests on. Nothing below runs the test suite, so a
       # tag pointing off main would publish code the Check gate never saw. In a script
