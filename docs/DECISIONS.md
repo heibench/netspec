@@ -952,18 +952,29 @@ netspec would have made:**
   it is verified, as D6 asks of any KiCad fact.
 * `check --netlist` refuses a netlist whose recorded schematic has a different file name
   from the contract's. The name, not the path: the export may come from another
-  checkout or machine, which is the point of the feature.
+  checkout or machine, which is the point of the feature. KiCad records the OS-native
+  path, so the name is taken across both separators: a Windows path read as POSIX is
+  one long name, and every Windows export would be refused. A different board with the
+  same file name passes; that is accepted as the cost of not pinning paths.
 
 Refusals are usage errors, exit 64: the invocation named the wrong file, and nothing was
 read about any design. A file that is not there is an environment fault, exit 4, as a
 missing schematic is (D10).
 
-**What a file cannot prove, netspec says.** KiCad 10.0.8 writes an empty
+**What a file cannot prove, netspec does not pass.** KiCad 10.0.8 writes an empty
 `schematic_parity` list whether or not `--schematic-parity` was passed (measured on
-2027-01-01 with the same board exported both ways), so `gate --drc` prints that parity
-is unproven from the file. Likewise `check --netlist` cannot tell which variant a
-netlist was exported with, and says so when the contract names one.
+2027-01-01 with the same board exported both ways). The engine route always runs parity,
+so a clean DRC report read as a pass would turn green on exactly the board D13 is about.
+`gate --drc` therefore exits 2, incomplete, when nothing else fails it, and says why on
+stderr; a report with violations still exits 1. Refusing the report (64) would be wrong:
+no report can ever prove parity, and `--drc` would be unusable. `check --netlist` cannot
+tell which variant a netlist was exported with either, and says so when the contract
+names one.
 
 **The netlist's `source` is the schematic KiCad recorded, not the export's path**, so a
 snapshot from the export equals the engine's snapshot of the same design. That equality
-is checked against a real engine in the self-connectivity workflow, not asserted.
+is checked against a real engine in the self-connectivity workflow, not asserted: four
+fixtures, the snapshots compared byte for byte and `gate`'s findings line for line. The
+workflow's container is KiCad 10.0.4 (tag `latest`), not the 10.0.8 the parity
+measurement used. No fixture has a board, so `--drc` is checked only against reports
+written in KiCad's shape by the unit tests, not against a real engine.

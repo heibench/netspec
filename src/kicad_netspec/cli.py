@@ -18,7 +18,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from kicad_netspec import __version__, contract, snapshot
 from kicad_netspec.check import CheckReport, Verdict, check_spec
@@ -368,6 +368,17 @@ def _check(args: argparse.Namespace) -> int:
     return _EXIT[report.verdict]
 
 
+def _file_name(recorded: str) -> str:
+    """The file name in a path KiCad recorded on whatever system exported it.
+
+    KiCad writes the OS-native path, so a netlist exported on Windows names
+    ``C:\\...\\board.kicad_sch``, which a POSIX ``Path`` reads as one long name.
+    """
+    if "\\" in recorded:
+        return PureWindowsPath(recorded).name
+    return PurePosixPath(recorded).name
+
+
 def _exported_for(path: Path, source: Path, variant: str | None) -> Netlist:
     """An exported netlist, refused unless it was exported from the contract's design.
 
@@ -379,7 +390,7 @@ def _exported_for(path: Path, source: Path, variant: str | None) -> Netlist:
     if path.suffix not in exported.NETLIST_SUFFIXES:
         raise NotAnExport(f"--netlist takes an exported netlist (.xml), not {path}")
     netlist = _read_netlist(path, None)
-    recorded = Path(netlist.source).name
+    recorded = _file_name(netlist.source)
     if recorded != source.name:
         raise NotAnExport(
             f"{path} was exported from {recorded or 'an unnamed design'}, "
@@ -421,11 +432,6 @@ def _gate(args: argparse.Namespace) -> int:
             report = exported.read_rule_report(path, kind)
             label = "ERC" if kind == "erc" else "DRC"
             _print_rules(report, f"{label} (from {path}, KiCad {report.kicad_version or '?'})")
-            if kind == "drc":
-                print(
-                    "  note: a DRC report does not record whether --schematic-parity was "
-                    "used; export it with that flag, or parity was not checked"
-                )
             reports.append(report)
     else:
         if design is None:
@@ -451,7 +457,19 @@ def _gate(args: argparse.Namespace) -> int:
         "warning": errors + warnings,
         "any": sum(len(r.findings) for r in reports),
     }[args.fail_on]
-    return EXIT_VIOLATION if threshold else EXIT_OK
+    if threshold:
+        return EXIT_VIOLATION
+    if any(kind == "drc" for kind, _ in files):
+        # The engine route always runs parity. A DRC report cannot show that it did
+        # (D28), so a clean one is not a pass: green here would be the board D13 is
+        # about. Incomplete, not refused, because no report can ever prove parity.
+        print(
+            "incomplete: a DRC report does not record whether --schematic-parity was "
+            "used, so schematic parity is unproven",
+            file=sys.stderr,
+        )
+        return EXIT_INCOMPLETE
+    return EXIT_OK
 
 
 def _guard(args: argparse.Namespace) -> int:

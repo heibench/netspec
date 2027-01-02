@@ -35,7 +35,8 @@ jobs:
 
       # #50, D28: netspec reads what KiCad exported. This container's KiCad exports
       # each fixture, and netspec's reading of the file must equal its reading of the
-      # schematic: the same snapshot, byte for byte, and the same gate verdict.
+      # schematic: the same snapshot, byte for byte, and the same gate findings and exit.
+      # ERC only: no fixture has a .kicad_pcb, so --drc has no real-engine check here.
       - name: Exported files read the same as the engine
         shell: bash
         run: |
@@ -50,11 +51,15 @@ jobs:
             cmp "$work/$name.engine.json" "$work/$name.export.json"
             kicad-cli sch erc --format json --severity-all -o "$work/$name.erc.json" "$sch"
             set +e
-            python3 -m kicad_netspec.cli gate "$sch"
+            python3 -m kicad_netspec.cli gate "$sch" > "$work/$name.engine.txt"
             engine=$?
-            python3 -m kicad_netspec.cli gate --erc "$work/$name.erc.json"
+            python3 -m kicad_netspec.cli gate --erc "$work/$name.erc.json" > "$work/$name.file.txt"
             from_file=$?
             set -e
+            cat "$work/$name.file.txt"
             echo "$name: gate exits $engine from the engine, $from_file from the report"
             test "$engine" = "$from_file"
+            # Only the first line names the route. Every finding below it must match, so
+            # a file route that read different findings fails here even at the same exit.
+            diff <(tail -n +2 "$work/$name.engine.txt") <(tail -n +2 "$work/$name.file.txt")
           done

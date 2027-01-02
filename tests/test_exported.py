@@ -168,6 +168,19 @@ def test_check_refuses_an_export_of_a_different_design(tmp_path: Path) -> None:
     assert cli.main(["check", str(contract), "--netlist", str(SWAPPED)]) == cli.EXIT_USAGE
 
 
+def test_check_reads_an_export_made_on_windows(tmp_path: Path) -> None:
+    """KiCad records the OS-native path; read as POSIX, a Windows one is a single name."""
+    text = GOOD.read_text(encoding="utf-8")
+    recorded = read_netlist(GOOD).source
+    windows = tmp_path / "board.xml"
+    windows.write_text(text.replace(recorded, r"C:\Users\x\boards\good_ldo.kicad_sch", 1))
+    assert read_netlist(windows).source.endswith("good_ldo.kicad_sch")
+
+    assert cli.main(["check", str(_contract(tmp_path)), "--netlist", str(windows)]) == (cli.EXIT_OK)
+    other = _contract(tmp_path, source="another.kicad_sch")
+    assert cli.main(["check", str(other), "--netlist", str(windows)]) == cli.EXIT_USAGE
+
+
 def test_a_contract_may_name_an_export_as_its_source(tmp_path: Path) -> None:
     contract = _contract(tmp_path, source=str(GOOD))
     assert cli.main(["check", str(contract)]) == cli.EXIT_OK
@@ -189,19 +202,36 @@ def test_gate_reads_erc_findings_nested_per_sheet(tmp_path: Path) -> None:
     assert report.findings[0].sheet == "/"
 
 
-def test_gate_reads_a_drc_report_and_says_parity_is_unproven(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_a_drc_report_with_violations_fails(tmp_path: Path) -> None:
     failing = _drc(tmp_path, [_violation("error", "unconnected_items")])
     assert cli.main(["gate", "--drc", str(failing)]) == cli.EXIT_VIOLATION
-    assert "--schematic-parity" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fail_on", ["error", "warning", "any"])
+def test_a_clean_drc_report_is_incomplete_not_a_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fail_on: str
+) -> None:
+    """D28: the engine route always runs parity, and a report cannot show it did, so a
+    clean one is not green -- that would be the board D13 is about."""
+    clean = _drc(tmp_path, [])
+    assert cli.main(["gate", "--drc", str(clean), "--fail-on", fail_on]) == (cli.EXIT_INCOMPLETE)
+    assert "--schematic-parity" in capsys.readouterr().err
 
 
 def test_gate_fails_on_either_report_when_given_both(tmp_path: Path) -> None:
-    erc = _erc(tmp_path, [])
+    clean_erc = _erc(tmp_path, [])
     drc = _drc(tmp_path, [_violation("warning", "unconnected_items")])
-    assert cli.main(["gate", "--erc", str(erc), "--drc", str(drc)]) == cli.EXIT_OK
-    assert cli.main(["gate", "--erc", str(erc), "--drc", str(drc), "--fail-on", "warning"]) == (
+    assert cli.main(["gate", "--erc", str(clean_erc), "--drc", str(drc)]) == (
+        cli.EXIT_INCOMPLETE
+    ), "nothing failed, and parity is unproven"
+    assert cli.main(
+        ["gate", "--erc", str(clean_erc), "--drc", str(drc), "--fail-on", "warning"]
+    ) == (cli.EXIT_VIOLATION)
+
+    failing = tmp_path / "failing"
+    failing.mkdir()
+    erc = _erc(failing, [_violation("error")])
+    assert cli.main(["gate", "--erc", str(erc), "--drc", str(_drc(tmp_path, []))]) == (
         cli.EXIT_VIOLATION
     )
 

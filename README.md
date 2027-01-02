@@ -170,8 +170,9 @@ exit `64` and the command that produces the right file:
 - `check --netlist` with a netlist exported from a different schematic than the
   contract names.
 
-A DRC report does not record whether `--schematic-parity` was used, so `gate` says so
-rather than claiming parity was checked. See D28.
+A DRC report does not record whether `--schematic-parity` was used, so a clean one
+makes `gate` exit `2` (incomplete), not `0`: parity is unproven from the file. A report
+with violations still exits `1`. See D28.
 
 ## In your test suite
 
