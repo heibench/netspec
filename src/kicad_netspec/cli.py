@@ -18,7 +18,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from kicad_netspec import __version__, contract, snapshot
 from kicad_netspec.check import CheckReport, Verdict, check_spec
@@ -26,7 +26,15 @@ from kicad_netspec.diff import NetlistDiff, diff_netlists
 from kicad_netspec.isolate import ContractError, load_isolated
 from kicad_netspec.model import Netlist
 from kicad_netspec.ops.guard import guard as run_guard
-from kicad_netspec.oracle import Cli10Backend, EnvironmentError_, RuleReport, find_kicad_cli
+from kicad_netspec.oracle import (
+    Cli10Backend,
+    EnvironmentError_,
+    KiCadNotFound,
+    NotAnExport,
+    RuleReport,
+    exported,
+    find_kicad_cli,
+)
 from kicad_netspec.report import check_report
 
 EXIT_OK = 0
@@ -71,6 +79,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_USAGE
     try:
         return int(args.handler(args))
+    except NotAnExport as exc:
+        # A file given in place of running KiCad that is not what KiCad exports: the
+        # invocation is wrong, and nothing was read about any design (#50).
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     except EnvironmentError_ as exc:
         # An environment fault is never a statement about the design.
         print(f"error: {exc}", file=sys.stderr)
@@ -79,6 +92,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_ENVIRONMENT
+
+
+_DESIGN_HELP = "a .kicad_sch, or the netlist KiCad exported from one (--format kicadxml)"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -90,10 +106,17 @@ def _parser() -> argparse.ArgumentParser:
     subs = parser.add_subparsers(dest="command")
 
     doctor = subs.add_parser("doctor", help="check that a KiCad engine can be found and run")
+    doctor.add_argument(
+        "files",
+        type=Path,
+        nargs="*",
+        help="exported netlists or ERC/DRC reports: say what each is and which KiCad "
+        "wrote it; no engine is needed to read them",
+    )
     doctor.set_defaults(handler=_doctor)
 
     netlist = subs.add_parser("netlist", help="show what KiCad thinks is connected")
-    netlist.add_argument("schematic", type=Path)
+    netlist.add_argument("schematic", type=Path, help=_DESIGN_HELP)
     netlist.add_argument("--variant", default=None, help="design variant to export")
     netlist.add_argument(
         "--all", action="store_true", help="include nets with only one pin on them"
@@ -101,14 +124,14 @@ def _parser() -> argparse.ArgumentParser:
     netlist.set_defaults(handler=_netlist)
 
     snap = subs.add_parser("snap", help="record connectivity as stable JSON")
-    snap.add_argument("schematic", type=Path)
+    snap.add_argument("schematic", type=Path, help=_DESIGN_HELP)
     snap.add_argument("-o", "--output", type=Path, required=True)
     snap.add_argument("--variant", default=None)
     snap.set_defaults(handler=_snap)
 
     d = subs.add_parser("diff", help="what changed between two readings of a design")
-    d.add_argument("before", type=Path, help="a snapshot, or a schematic")
-    d.add_argument("after", type=Path, help="a snapshot, or a schematic")
+    d.add_argument("before", type=Path, help="a snapshot, an exported netlist, or a schematic")
+    d.add_argument("after", type=Path, help="a snapshot, an exported netlist, or a schematic")
     d.add_argument("--variant", default=None)
     d.add_argument("--exit-zero", action="store_true", help="report changes but always exit 0")
     d.set_defaults(handler=_diff)
@@ -121,10 +144,33 @@ def _parser() -> argparse.ArgumentParser:
         default="text",
         help="text for a person, json for anything else (D2)",
     )
+    check.add_argument(
+        "--netlist",
+        type=Path,
+        default=None,
+        help="read this netlist KiCad exported from the contract's schematic, "
+        "instead of running KiCad on it",
+    )
     check.set_defaults(handler=_check)
 
     gate = subs.add_parser("gate", help="run ERC and DRC at every severity")
-    gate.add_argument("design", type=Path, help="a .kicad_sch or a .kicad_pcb")
+    gate.add_argument(
+        "design", type=Path, nargs="?", default=None, help="a .kicad_sch or a .kicad_pcb"
+    )
+    gate.add_argument(
+        "--erc",
+        type=Path,
+        default=None,
+        help="read this ERC report KiCad exported (--format json --severity-all) "
+        "instead of running ERC",
+    )
+    gate.add_argument(
+        "--drc",
+        type=Path,
+        default=None,
+        help="read this DRC report KiCad exported (--format json --severity-all "
+        "--schematic-parity) instead of running DRC",
+    )
     gate.add_argument(
         "--fail-on",
         default="error",
@@ -142,7 +188,23 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _doctor(_args: argparse.Namespace) -> int:
+def _doctor(args: argparse.Namespace) -> int:
+    files = getattr(args, "files", None) or []
+    for path in files:
+        kind, version = exported.describe(path)
+        print(f"file     : {path}")
+        print(f"  is     : exported {kind}")
+        print(f"  KiCad  : {version or 'not recorded'}")
+    if files:
+        # The files are what will be read, so an engine is optional here. Say whether
+        # there is one, but do not fail for its absence: that is the point of #50.
+        try:
+            cli = find_kicad_cli()
+        except KiCadNotFound:
+            print("engine   : none found (not needed to read the files above)")
+            return EXIT_OK
+        print(f"engine   : {cli}  (not used for the files above)")
+        return EXIT_OK
     cli = find_kicad_cli()
     caps = Cli10Backend(cli).capabilities()
     print(f"engine   : {cli}")
@@ -153,8 +215,20 @@ def _doctor(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _read_netlist(path: Path, variant: str | None) -> Netlist:
+    """Run KiCad on a schematic, or read the netlist KiCad already exported from one."""
+    if path.suffix in exported.NETLIST_SUFFIXES:
+        if variant:
+            raise NotAnExport(
+                f"--variant does not apply to {path}: the variant is chosen when the "
+                "netlist is exported"
+            )
+        return exported.read_netlist(path)
+    return Cli10Backend().netlist(path, variant=variant)
+
+
 def _netlist(args: argparse.Namespace) -> int:
-    netlist = Cli10Backend().netlist(args.schematic, variant=args.variant)
+    netlist = _read_netlist(args.schematic, args.variant)
 
     print(f"{netlist.source or args.schematic}")
     print(f"  {len(netlist.components)} components, {len(netlist.nets)} nets")
@@ -177,20 +251,20 @@ def _netlist(args: argparse.Namespace) -> int:
 
 
 def _snap(args: argparse.Namespace) -> int:
-    netlist = Cli10Backend().netlist(args.schematic, variant=args.variant)
+    netlist = _read_netlist(args.schematic, args.variant)
     out = snapshot.write(netlist, args.output)
     print(f"{out}  ({len(netlist.components)} components, {len(netlist.nets)} nets)")
     return EXIT_OK
 
 
 def _load_side(path: Path, variant: str | None) -> Netlist:
-    """Accept either a snapshot or a design, so `diff` needs no flags to say which."""
+    """Accept a snapshot, an exported netlist or a design, so `diff` needs no flags."""
     if path.suffix == ".json":
         try:
             return snapshot.read(path)
         except snapshot.SnapshotError as exc:
             raise EnvironmentError_(str(exc)) from exc
-    return Cli10Backend().netlist(path, variant=variant)
+    return _read_netlist(path, variant)
 
 
 def _diff(args: argparse.Namespace) -> int:
@@ -276,7 +350,11 @@ def _check(args: argparse.Namespace) -> int:
         raise EnvironmentError_(str(exc)) from exc
 
     source = Path(contract.resolve_source(spec, args.contract))
-    netlist = Cli10Backend().netlist(source, variant=spec.variant)
+    if args.netlist is not None:
+        netlist = _exported_for(args.netlist, source, spec.variant)
+        source = args.netlist
+    else:
+        netlist = _read_netlist(source, spec.variant)
     report = check_spec(spec, netlist)
 
     if getattr(args, "format", "text") == "json":
@@ -290,6 +368,43 @@ def _check(args: argparse.Namespace) -> int:
     return _EXIT[report.verdict]
 
 
+def _file_name(recorded: str) -> str:
+    """The file name in a path KiCad recorded on whatever system exported it.
+
+    KiCad writes the OS-native path, so a netlist exported on Windows names
+    ``C:\\...\\board.kicad_sch``, which a POSIX ``Path`` reads as one long name.
+    """
+    if "\\" in recorded:
+        return PureWindowsPath(recorded).name
+    return PurePosixPath(recorded).name
+
+
+def _exported_for(path: Path, source: Path, variant: str | None) -> Netlist:
+    """An exported netlist, refused unless it was exported from the contract's design.
+
+    Matched on the file name KiCad recorded, not the whole path: the export may come
+    from another checkout or another machine, as in a CI job that exports and a job
+    that checks. A different name is a different design, and checking a contract
+    against it would be a verdict about the wrong board.
+    """
+    if path.suffix not in exported.NETLIST_SUFFIXES:
+        raise NotAnExport(f"--netlist takes an exported netlist (.xml), not {path}")
+    netlist = _read_netlist(path, None)
+    recorded = _file_name(netlist.source)
+    if recorded != source.name:
+        raise NotAnExport(
+            f"{path} was exported from {recorded or 'an unnamed design'}, "
+            f"but the contract reads {source.name}"
+        )
+    if variant:
+        print(
+            f"note: the contract asks for variant {variant!r}; netspec cannot tell which "
+            f"variant {path} was exported with",
+            file=sys.stderr,
+        )
+    return netlist
+
+
 def _print_rules(report: RuleReport, label: str) -> None:
     errors, warnings = report.errors, report.warnings
     print(f"{label}: {len(errors)} error(s), {len(warnings)} warning(s)")
@@ -300,26 +415,61 @@ def _print_rules(report: RuleReport, label: str) -> None:
 
 
 def _gate(args: argparse.Namespace) -> int:
-    backend = Cli10Backend()
-    design = args.design
-    if design.suffix == ".kicad_pcb":
-        report = backend.drc(design, schematic_parity=True)
-        _print_rules(report, "DRC (with schematic parity)")
+    candidates: tuple[tuple[exported.RuleKind, Path | None], ...] = (
+        ("erc", args.erc),
+        ("drc", args.drc),
+    )
+    files: list[tuple[exported.RuleKind, Path]] = [
+        (kind, path) for kind, path in candidates if path is not None
+    ]
+    design: Path | None = args.design
+    if files and design is not None:
+        raise NotAnExport("gate takes a design to check, or exported reports, not both")
+
+    reports: list[RuleReport] = []
+    if files:
+        for kind, path in files:
+            report = exported.read_rule_report(path, kind)
+            label = "ERC" if kind == "erc" else "DRC"
+            _print_rules(report, f"{label} (from {path}, KiCad {report.kicad_version or '?'})")
+            reports.append(report)
     else:
-        report = backend.erc(design)
-        _print_rules(report, "ERC")
+        if design is None:
+            raise NotAnExport("gate needs a design, or --erc and/or --drc reports")
+        backend = Cli10Backend()
+        if design.suffix == ".kicad_pcb":
+            report = backend.drc(design, schematic_parity=True)
+            _print_rules(report, "DRC (with schematic parity)")
+        else:
+            report = backend.erc(design)
+            _print_rules(report, "ERC")
+        reports.append(report)
 
     print(
         "\nseverities requested: "
-        + ", ".join(report.severities_requested)
+        + ", ".join(reports[0].severities_requested)
         + "   (KiCad's defaults would hide most of these)"
     )
+    errors = sum(len(r.errors) for r in reports)
+    warnings = sum(len(r.warnings) for r in reports)
     threshold = {
-        "error": len(report.errors),
-        "warning": len(report.errors) + len(report.warnings),
-        "any": len(report.findings),
+        "error": errors,
+        "warning": errors + warnings,
+        "any": sum(len(r.findings) for r in reports),
     }[args.fail_on]
-    return EXIT_VIOLATION if threshold else EXIT_OK
+    if threshold:
+        return EXIT_VIOLATION
+    if any(kind == "drc" for kind, _ in files):
+        # The engine route always runs parity. A DRC report cannot show that it did
+        # (D28), so a clean one is not a pass: green here would be the board D13 is
+        # about. Incomplete, not refused, because no report can ever prove parity.
+        print(
+            "incomplete: a DRC report does not record whether --schematic-parity was "
+            "used, so schematic parity is unproven",
+            file=sys.stderr,
+        )
+        return EXIT_INCOMPLETE
+    return EXIT_OK
 
 
 def _guard(args: argparse.Namespace) -> int:

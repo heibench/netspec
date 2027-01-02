@@ -143,6 +143,37 @@ It needs KiCad, so run the job in a KiCad container -- see
 is updated in place rather than stacked per push, and a missing engine reports that it
 checked nothing rather than failing the board.
 
+## From files KiCad exported
+
+Where netspec cannot run KiCad itself -- a CI job without KiCad, an archive, a sandbox
+that can run KiCad only as a command of its own -- hand it the files KiCad exported:
+
+```sh
+kicad-cli sch export netlist --format kicadxml -o board.xml board.kicad_sch
+kicad-cli sch erc --format json --severity-all -o erc.json board.kicad_sch
+kicad-cli pcb drc --format json --severity-all --schematic-parity -o drc.json board.kicad_pcb
+
+netspec snap board.xml -o before.json            # as from the schematic
+netspec diff before.json board.xml
+netspec check contract.py --netlist board.xml    # the contract's design, as exported
+netspec gate --erc erc.json --drc drc.json
+netspec doctor board.xml erc.json drc.json       # what each file is, and which KiCad wrote it
+```
+
+A netlist is read wherever a schematic is, by its `.xml` suffix. The snapshot it gives is
+the one the engine gives for the same design and KiCad version. What is refused, with
+exit `64` and the command that produces the right file:
+
+- KiCad's default netlist format (an s-expression `.net`); netspec reads `kicadxml`.
+- A report exported without `--severity-all`. The report records its severities, and at
+  KiCad's defaults it can be clean on a board that is not (D13).
+- `check --netlist` with a netlist exported from a different schematic than the
+  contract names.
+
+A DRC report does not record whether `--schematic-parity` was used, so a clean one
+makes `gate` exit `2` (incomplete), not `0`: parity is unproven from the file. A report
+with violations still exits `1`. See D28.
+
 ## In your test suite
 
 Installing the package registers a pytest plugin; no conftest needed:
