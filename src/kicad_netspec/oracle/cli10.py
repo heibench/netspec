@@ -24,14 +24,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from kicad_netspec.model import Netlist
-from kicad_netspec.oracle.base import Capabilities, EnvironmentError_, Finding, RuleReport
+from kicad_netspec.oracle.base import Capabilities, EnvironmentError_, RuleReport
 from kicad_netspec.oracle.discovery import KiCadCli, KiCadNotFound, find_kicad_cli
+from kicad_netspec.oracle.rules import DRC_CATEGORIES, ERC_CATEGORIES, report_from_json
 from kicad_netspec.parse import ParseError, parse_kicadxml_file
 
 __all__ = ["Cli10Backend"]
 
 _TIMEOUT = 300
-_ALL_SEVERITIES = ("error", "warning", "exclusion")
 
 
 class Cli10Backend:
@@ -93,7 +93,7 @@ class Cli10Backend:
                 ]
             )
             payload = _load(out, source)
-        return _report(payload, source, ("violations",))
+        return report_from_json(payload, str(source), ERC_CATEGORIES)
 
     def drc(self, board: Path, *, schematic_parity: bool = True) -> RuleReport:
         source = _require(board, sandboxed=self._cli.sandboxed)
@@ -103,7 +103,7 @@ class Cli10Backend:
         with self._workfile(source, ".drc.json") as out:
             self._run([*args, "--output", str(out), str(source)])
             payload = _load(out, source)
-        return _report(payload, source, ("violations", "unconnected_items", "schematic_parity"))
+        return report_from_json(payload, str(source), DRC_CATEGORIES)
 
     # -- plumbing --------------------------------------------------------------
 
@@ -192,42 +192,3 @@ def _load(path: Path, source: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EnvironmentError_(f"could not read the report KiCad wrote: {exc}") from exc
-
-
-def _report(payload: dict, source: Path, categories: Sequence[str]) -> RuleReport:
-    """Normalise KiCad's two report shapes into one.
-
-    ``pcb drc`` puts findings in flat top-level lists. ``sch erc`` nests them per sheet
-    under ``sheets[].violations``, which is easy to miss: reading only the top level
-    yields an empty report on a schematic that in fact has violations.
-    """
-    findings: list[Finding] = []
-
-    for category in categories:
-        for entry in payload.get(category, ()):
-            findings.append(_finding(entry, category))
-
-    for sheet in payload.get("sheets", ()):
-        path = sheet.get("path", "")
-        for entry in sheet.get("violations", ()):
-            findings.append(_finding(entry, "violations", sheet=path))
-
-    return RuleReport(
-        findings=tuple(findings),
-        source=str(source),
-        kicad_version=str(payload.get("kicad_version", "")),
-        severities_requested=_ALL_SEVERITIES,
-    )
-
-
-def _finding(entry: dict, category: str, *, sheet: str = "") -> Finding:
-    return Finding(
-        kind=entry.get("type", "unknown"),
-        severity=entry.get("severity", "unknown"),
-        description=entry.get("description", ""),
-        category=category,
-        sheet=sheet,
-        items=tuple(
-            i.get("description", "") for i in entry.get("items", ()) if isinstance(i, dict)
-        ),
-    )

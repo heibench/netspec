@@ -9,6 +9,7 @@ from kicad_netspec.oracle.base import (
 )
 from kicad_netspec.oracle.cli10 import Cli10Backend
 from kicad_netspec.oracle.discovery import KiCadCli, KiCadNotFound, find_kicad_cli
+from kicad_netspec.oracle.exported import NotAnExport
 
 __all__ = [
     "Capabilities",
@@ -17,6 +18,7 @@ __all__ = [
     "Finding",
     "KiCadCli",
     "KiCadNotFound",
+    "NotAnExport",
     "Oracle",
     "RuleReport",
     "find_kicad_cli",

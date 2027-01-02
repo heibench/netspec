@@ -926,3 +926,44 @@ and was the least of it:
 **The budget figure is produced, never typed.** `tool_schema_size()` is the only source,
 it is asserted in CI, and any published number carries the command that produced it. The
 figure stood at 834 through two renderings that changed what it measured.
+
+## D28 — netspec reads what KiCad exported, and refuses what would hide findings (issue #50)
+
+`snap`, `netlist`, `diff` and `check` take a `kicadxml` netlist KiCad exported, and
+`gate` takes ERC and DRC JSON reports (`--erc`, `--drc`), in place of running KiCad.
+The export and the check can then run in different places: a CI job with KiCad and one
+without, an archive checked later, or a sandbox that may run KiCad only as a command of
+its own and never as netspec's child process.
+
+**It stays inside D4.** The readers are in `oracle/exported.py`, beside the engine
+backend, and the ERC/DRC JSON normaliser moved to `oracle/rules.py` so the engine and
+the file are read by one function and cannot disagree about a report. Nothing above the
+oracle learns where a netlist came from.
+
+**A file stands in for a run netspec did not see, so it must show it was the run
+netspec would have made:**
+
+* A report lists `included_severities`. Without all three of `error`, `warning`,
+  `exclusion` it was not run at `--severity-all`, and D13 is the reason that matters:
+  at the defaults, `footprint_symbol_mismatch` is a warning nobody sees and parity looks
+  clean. Such a report is refused, not read with a caveat.
+* A report's `$schema` names what it is (`erc.v1`, `drc.v1`). An unknown schema, or a
+  DRC report passed as the ERC one, is refused. A later schema version is refused until
+  it is verified, as D6 asks of any KiCad fact.
+* `check --netlist` refuses a netlist whose recorded schematic has a different file name
+  from the contract's. The name, not the path: the export may come from another
+  checkout or machine, which is the point of the feature.
+
+Refusals are usage errors, exit 64: the invocation named the wrong file, and nothing was
+read about any design. A file that is not there is an environment fault, exit 4, as a
+missing schematic is (D10).
+
+**What a file cannot prove, netspec says.** KiCad 10.0.8 writes an empty
+`schematic_parity` list whether or not `--schematic-parity` was passed (measured on
+2027-01-01 with the same board exported both ways), so `gate --drc` prints that parity
+is unproven from the file. Likewise `check --netlist` cannot tell which variant a
+netlist was exported with, and says so when the contract names one.
+
+**The netlist's `source` is the schematic KiCad recorded, not the export's path**, so a
+snapshot from the export equals the engine's snapshot of the same design. That equality
+is checked against a real engine in the self-connectivity workflow, not asserted.

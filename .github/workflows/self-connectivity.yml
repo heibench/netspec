@@ -32,3 +32,29 @@ jobs:
             tests/fixtures/good_ldo.kicad_sch
             tests/fixtures/polcap_rail_correct.kicad_sch
           netspec-version: "-e ."
+
+      # #50, D28: netspec reads what KiCad exported. This container's KiCad exports
+      # each fixture, and netspec's reading of the file must equal its reading of the
+      # schematic: the same snapshot, byte for byte, and the same gate verdict.
+      - name: Exported files read the same as the engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/exported"
+          mkdir -p "$work"
+          for name in good_ldo hierarchy netclasses dangling_wires; do
+            sch="tests/fixtures/$name.kicad_sch"
+            kicad-cli sch export netlist --format kicadxml -o "$work/$name.xml" "$sch"
+            python3 -m kicad_netspec.cli snap -o "$work/$name.engine.json" "$sch"
+            python3 -m kicad_netspec.cli snap -o "$work/$name.export.json" "$work/$name.xml"
+            cmp "$work/$name.engine.json" "$work/$name.export.json"
+            kicad-cli sch erc --format json --severity-all -o "$work/$name.erc.json" "$sch"
+            set +e
+            python3 -m kicad_netspec.cli gate "$sch"
+            engine=$?
+            python3 -m kicad_netspec.cli gate --erc "$work/$name.erc.json"
+            from_file=$?
+            set -e
+            echo "$name: gate exits $engine from the engine, $from_file from the report"
+            test "$engine" = "$from_file"
+          done
